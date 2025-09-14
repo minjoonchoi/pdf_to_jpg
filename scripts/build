@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<USAGE
+Usage: $(basename "$0") [--install | --uninstall]
+
+Env:
+  TARGET   Cargo target triple (optional)
+  PROFILE  Cargo profile (default: release)
+
+Actions:
+  --install     Copy binary and Pdfium next to it into ~/.local/bin and update PATH in ~/.zshrc
+  --uninstall   Remove installed files and PATH block from ~/.zshrc
+
+No flag: only build and bundle Pdfium next to target binary.
+USAGE
+}
+
+INSTALL=false
+UNINSTALL=false
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --install) INSTALL=true ;;
+    --uninstall) UNINSTALL=true ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage; exit 1 ;;
+  esac
+  shift
+done
+
+if $INSTALL && $UNINSTALL; then
+  echo "Cannot use --install and --uninstall together" >&2
+  exit 1
+fi
+
+# Build target (default: current host)
+TARGET="${TARGET:-}"
+PROFILE="${PROFILE:-release}"
+
+# Detect platform
+OS=$(uname -s)
+ARCH=$(uname -m)
+
+# Map to asset pattern and library name
+case "$OS" in
+  Darwin)
+    LIBNAME="libpdfium.dylib"
+    if [[ "$ARCH" == "arm64" ]]; then
+      ASSET_PATTERN="pdfium-mac-arm64.tgz"
+    else
+      ASSET_PATTERN="pdfium-mac-x64.tgz"
+    fi
+    ;;
+  Linux)
+    LIBNAME="libpdfium.so"
+    if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+      ASSET_PATTERN="pdfium-linux-arm64.tgz"
+    else
+      ASSET_PATTERN="pdfium-linux-x64.tgz"
+    fi
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    LIBNAME="pdfium.dll"
+    ASSET_PATTERN="pdfium-win-x64.tgz"
+    ;;
+  *)
+    echo "Unsupported OS: $OS" >&2
+    exit 1
+    ;;
+ esac
+
+CARGO_CMD=(cargo build)
+if [[ -n "$TARGET" ]]; then CARGO_CMD+=(--target "$TARGET"); fi
+CARGO_CMD+=(--profile "$PROFILE")
+
+"${CARGO_CMD[@]}"
+
+# Determine binary path
+if [[ -n "$TARGET" ]]; then
+  BIN_DIR="target/${TARGET}/${PROFILE}"
+else
+  BIN_DIR="target/${PROFILE}"
+fi
+BIN_PATH="${BIN_DIR}/pdf_to_jpg"
+if [[ "$OS" == MINGW* || "$OS" == MSYS* || "$OS" == CYGWIN* ]]; then
+  BIN_PATH+=".exe"
+fi
+
+mkdir -p "$BIN_DIR"
+TMP_DIR="$(mktemp -d)"
+ARCHIVE="$TMP_DIR/pdfium"
+
+# Discover latest asset URL via GitHub API to avoid stale redirects
+API_URL="https://api.github.com/repos/bblanchon/pdfium-binaries/releases/latest"
+ASSET_URL=$(curl -sL "$API_URL" | grep -o '"browser_download_url"\s*:\s*"[^"]*"' | sed 's/.*: \"\(.*\)\"/\1/' | grep "$ASSET_PATTERN" | head -n 1 || true)
+if [[ -z "$ASSET_URL" ]]; then
+  echo "Failed to find asset URL for pattern $ASSET_PATTERN from $API_URL" >&2
+  exit 1
+fi
+
+# Download
+curl -L -o "$ARCHIVE" "$ASSET_URL"
+
+# Extract and copy lib next to binary
+case "$ASSET_URL" in
+  *.tgz)
+    tar -xzf "$ARCHIVE" -C "$TMP_DIR"
+    ;;
+  *.zip)
+    unzip -q "$ARCHIVE" -d "$TMP_DIR"
+    ;;
+  *)
+    echo "Unknown archive type: $URL" >&2
+    exit 1
+    ;;
+ esac
+
+FOUND=$(find "$TMP_DIR" -type f -name "$LIBNAME" | head -n 1 || true)
+if [[ -z "$FOUND" ]]; then
+  echo "Could not locate $LIBNAME inside archive" >&2
+  exit 1
+fi
+cp "$FOUND" "$BIN_DIR/$LIBNAME"
+
+echo "Built: $BIN_PATH"
+echo "Bundled: $BIN_DIR/$LIBNAME"
+
+# Optional install/uninstall
+DEST="$HOME/.local/bin"
+ZSHRC="$HOME/.zshrc"
+BLOCK_START="# >>> pdf_to_jpg PATH >>>"
+BLOCK_END="# <<< pdf_to_jpg PATH <<<"
+
+if $INSTALL; then
+  mkdir -p "$DEST"
+  # Copy executable and bundled library
+  cp -f "$BIN_PATH" "$DEST/pdf_to_jpg"
+  cp -f "$BIN_DIR/$LIBNAME" "$DEST/$LIBNAME"
+  echo "Installed binary: $DEST/pdf_to_jpg"
+  echo "Installed library: $DEST/$LIBNAME"
+
+  # Ensure PATH contains ~/.local/bin via managed block
+  if [[ -f "$ZSHRC" ]]; then
+    cp "$ZSHRC" "$ZSHRC.bak.$(date +%s)"
+  else
+    touch "$ZSHRC"
+  fi
+
+  if ! grep -q "${BLOCK_START}" "$ZSHRC"; then
+    {
+      echo "$BLOCK_START"
+      echo "# Added by pdf_to_jpg installer"
+      echo "export PATH=\"$HOME/.local/bin:$PATH\""
+      echo "$BLOCK_END"
+    } >> "$ZSHRC"
+    echo "Updated PATH in $ZSHRC (open a new terminal or run: source $ZSHRC)"
+  else
+    echo "PATH block already present in $ZSHRC"
+  fi
+fi
+
+if $UNINSTALL; then
+  # Remove files
+  rm -f "$DEST/pdf_to_jpg" "$DEST/$LIBNAME" || true
+  echo "Removed installed files from $DEST (if existed)"
+
+  # Remove PATH block
+  if [[ -f "$ZSHRC" ]]; then
+    if grep -q "${BLOCK_START}" "$ZSHRC"; then
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        sed -i '' -e "/${BLOCK_START}/,/${BLOCK_END}/d" "$ZSHRC"
+      else
+        sed -i -e "/${BLOCK_START}/,/${BLOCK_END}/d" "$ZSHRC"
+      fi
+      echo "Removed PATH block from $ZSHRC"
+    else
+      echo "No PATH block found in $ZSHRC"
+    fi
+  fi
+fi

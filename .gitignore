@@ -1,0 +1,17 @@
+# Compiled artifacts
+target/
+
+# Local installs
+*.dylib
+*.so
+*.dll
+
+# Temp archives
+*.tgz
+*.zip
+
+# Generated images
+*.jpg
+
+# macOS
+.DS_Store
