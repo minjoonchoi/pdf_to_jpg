@@ -5,7 +5,7 @@ Rust CLI/GUI to convert PDF pages to JPEG images with high-quality rendering via
 [한국어 문서(README.ko.md)](./README.ko.md)
 
 ## Features
-- Convert all pages or selected pages (GUI thumbnail selection or CLI `--pages`)
+- Convert all pages or selected pages (GUI thumbnail selection or CLI `--pages`); per-page rotation supported (applied to export)
 - Control DPI (`--dpi`) and JPEG quality (`--quality`)
 - Output naming prefix (`--prefix`); default is input filename + `_`
 - Default output directory when `--out` is omitted: `<input_dir>/<input_stem>/`
@@ -17,14 +17,22 @@ Rust CLI/GUI to convert PDF pages to JPEG images with high-quality rendering via
 - Header (fixed):
   - Left: [PDF icon] Choose PDF…, [Folder icon] Choose Output…
   - Right: When a file is selected, a red clear icon (✕) and the filename are shown (the whole icon+text area is clickable to clear)
-- Thumbnails: one-line horizontal strip; click to toggle selection; Select All / Deselect All buttons available
+- Thumbnails: one-line horizontal strip (pinned to the top inside each tile to avoid vertical jump on rotation); click to toggle selection
 - Footer (fixed):
+  - Left: Select All / Deselect All
   - Right: [Extract icon] Extract
 - If no pages are selected, pressing Extract shows an alert and cancels extraction
 - On success, the result directory is opened in the system file manager
 - Drag-and-drop was removed for a cleaner, compact layout
-- Window: width 620px; height auto-tightens based on content (thumbnails present or not)
-- Styling: header/footer have no extra padding or borders; all controls (icon+text buttons) share a unified height of 28px; spacing above selection controls is minimized for compactness
+- Preview: focused page preview above the strip; current rotation reflected; landscape preview is wider
+- Keyboard shortcuts:
+  - Left/Right Arrow: move focus prev/next
+  - Up/Down Arrow: rotate focused page 90° left/right
+  - Space: toggle selection on focused page
+  - A: toggle Select All / Deselect All
+  - Enter: extract selected pages
+- Window: width 620px; height dynamically grows with preview/strip (max ~1200px)
+- Styling: header/footer have no extra padding or borders; all controls share a unified height of 28px; thumbnails reduced to ~70% for better overview
 
 ## CLI
 ```bash
