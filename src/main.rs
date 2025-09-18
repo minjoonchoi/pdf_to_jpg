@@ -23,8 +23,13 @@ const WINDOW_WIDTH: f32 = 620.0;
 const WINDOW_HEIGHT_INITIAL: f32 = 330.0;
 const WINDOW_HEIGHT_NO_THUMBS: f32 = 260.0;
 const WINDOW_HEIGHT_WITH_THUMBS: f32 = 280.0;
-const WINDOW_HEIGHT_MAX: f32 = 720.0;
+const WINDOW_HEIGHT_MAX: f32 = 1200.0;
 const THUMB_WIDTH: u32 = 180;
+const THUMB_TARGET_HEIGHT: f32 = 150.0;
+const THUMB_LANDSCAPE_WIDTH: f32 = 260.0;
+const PREVIEW_MAX_W: f32 = 260.0;
+const PREVIEW_LANDSCAPE_MAX_W: f32 = 380.0;
+const THUMB_SCALE: f32 = 0.7;
 
 #[derive(Parser, Debug)]
 #[command(name = "pdf_to_jpg", version, about = "Convert each PDF page to JPG images", long_about = None)]
@@ -326,6 +331,7 @@ struct GuiApp {
     last_height: Option<f32>,
     show_selection_alert: bool,
     styled: bool,
+    focused_index: Option<usize>,
 }
 
 impl Default for GuiApp {
@@ -345,6 +351,7 @@ impl Default for GuiApp {
             last_height: None,
             show_selection_alert: false,
             styled: false,
+            focused_index: None,
         }
     }
 }
@@ -390,11 +397,20 @@ impl GuiApp {
                     egui::TextureOptions::default(),
                 );
 
+                // initial displayed size based on width target
+                let aspect = if base_w > 0 { base_h as f32 / base_w as f32 } else { 1.0 };
+                let width_target = if aspect < 1.0 { THUMB_LANDSCAPE_WIDTH } else { THUMB_WIDTH as f32 };
+                let init_size = if aspect < 1.0 {
+                    egui::vec2(width_target, (width_target * aspect).ceil()) * THUMB_SCALE
+                } else {
+                    egui::vec2(THUMB_TARGET_HEIGHT / aspect, THUMB_TARGET_HEIGHT) * THUMB_SCALE
+                };
+
                 self.thumbnails.push(PageThumb {
                     page_index_1based: i + 1,
                     selected: true,
                     tex: Some(tex),
-                    size: egui::vec2(width_px as f32, height_px as f32),
+                    size: init_size,
                     rotation_quadrants: 0,
                     base_w,
                     base_h,
@@ -446,10 +462,10 @@ impl eframe::App for GuiApp {
         let desired_h = if self.thumbnails.is_empty() {
             WINDOW_HEIGHT_NO_THUMBS
         } else {
-            // header + footer + controls padding + strip height
+            // header + footer + controls + preview + strip height
             let max_thumb_h = self.thumbnails.iter().map(|t| t.size.y).fold(0.0_f32, f32::max);
             let strip_h = (max_thumb_h + 50.0).max(72.0);
-            (HEADER_HEIGHT + FOOTER_HEIGHT + 80.0 + strip_h).clamp(WINDOW_HEIGHT_WITH_THUMBS, WINDOW_HEIGHT_MAX)
+            (HEADER_HEIGHT + FOOTER_HEIGHT + 260.0 + strip_h).clamp(WINDOW_HEIGHT_WITH_THUMBS, WINDOW_HEIGHT_MAX)
         };
         if self.last_height.map_or(true, |h| (h - desired_h).abs() > f32::EPSILON) {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WINDOW_WIDTH, desired_h)));
@@ -477,6 +493,8 @@ impl eframe::App for GuiApp {
         // Generate thumbnails when input is set/changed
         if self.input_path.is_some() && self.thumbs_for_path != self.input_path {
             self.generate_thumbnails(ctx);
+            // focus first page when new thumbnails are generated
+            self.focused_index = Some(0);
         }
 
         // Fixed top header bar
@@ -589,6 +607,126 @@ impl eframe::App for GuiApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            // Keyboard navigation
+            if self.input_path.is_some() && !self.thumbnails.is_empty() {
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    if let Some(mut fi) = self.focused_index { if fi > 0 { fi -= 1; self.focused_index = Some(fi); } }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    if let Some(mut fi) = self.focused_index { if fi + 1 < self.thumbnails.len() { fi += 1; self.focused_index = Some(fi); } }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    if let Some(fi) = self.focused_index {
+                        let t = &mut self.thumbnails[fi];
+                        t.rotation_quadrants = (t.rotation_quadrants + 3) % 4; // left
+                        let mut img = image::RgbaImage::from_raw(t.base_w, t.base_h, t.base_rgba.clone()).unwrap();
+                        match t.rotation_quadrants % 4 {
+                            1 => { img = imageops::rotate90(&img); }
+                            2 => { img = imageops::rotate180(&img); }
+                            3 => { img = imageops::rotate270(&img); }
+                            _ => {}
+                        }
+                        let rw = img.width();
+                        let rh = img.height();
+                        let size = [rw as usize, rh as usize];
+                        let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                        if let Some(tex) = &mut t.tex { tex.set(color_image, egui::TextureOptions::default()); }
+                        let aspect = if rw > 0 { rh as f32 / rw as f32 } else { 1.0 };
+                        let height_first = egui::vec2(THUMB_TARGET_HEIGHT / aspect, THUMB_TARGET_HEIGHT) * THUMB_SCALE;
+                        let width_target = if aspect < 1.0 { THUMB_LANDSCAPE_WIDTH } else { THUMB_WIDTH as f32 };
+                        let width_first = egui::vec2(width_target, (width_target * aspect).ceil()) * THUMB_SCALE;
+                        t.size = if aspect < 1.0 { width_first } else { height_first };
+                    }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    if let Some(fi) = self.focused_index {
+                        let t = &mut self.thumbnails[fi];
+                        t.rotation_quadrants = (t.rotation_quadrants + 1) % 4; // right
+                        let mut img = image::RgbaImage::from_raw(t.base_w, t.base_h, t.base_rgba.clone()).unwrap();
+                        match t.rotation_quadrants % 4 {
+                            1 => { img = imageops::rotate90(&img); }
+                            2 => { img = imageops::rotate180(&img); }
+                            3 => { img = imageops::rotate270(&img); }
+                            _ => {}
+                        }
+                        let rw = img.width();
+                        let rh = img.height();
+                        let size = [rw as usize, rh as usize];
+                        let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                        if let Some(tex) = &mut t.tex { tex.set(color_image, egui::TextureOptions::default()); }
+                        let aspect = if rw > 0 { rh as f32 / rw as f32 } else { 1.0 };
+                        let height_first = egui::vec2(THUMB_TARGET_HEIGHT / aspect, THUMB_TARGET_HEIGHT);
+                        let width_target = if aspect < 1.0 { THUMB_LANDSCAPE_WIDTH } else { THUMB_WIDTH as f32 };
+                        let width_first = egui::vec2(width_target, (width_target * aspect).ceil());
+                        t.size = if aspect < 1.0 { width_first } else { height_first };
+                    }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Space)) {
+                    if let Some(fi) = self.focused_index { let t = &mut self.thumbnails[fi]; t.selected = !t.selected; }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::A)) {
+                    if !self.thumbnails.is_empty() && !self.busy {
+                        let any_unselected = self.thumbnails.iter().any(|t| !t.selected);
+                        for t in &mut self.thumbnails { t.selected = any_unselected; }
+                    }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let can_extract = self.input_path.is_some() && !self.busy;
+                    if can_extract {
+                        if let Some(inp) = self.input_path.clone() {
+                            let out = self.out_dir.clone();
+                            self.busy = true;
+                            self.status = "Converting…".to_string();
+                            let mut selected_pages: Vec<usize> = self
+                                .thumbnails
+                                .iter()
+                                .filter(|t| t.selected)
+                                .map(|t| t.page_index_1based)
+                                .collect();
+                            if selected_pages.is_empty() && !self.thumbnails.is_empty() {
+                                self.show_selection_alert = true;
+                                self.status.clear();
+                                self.busy = false;
+                            } else {
+                                selected_pages.sort_unstable();
+                                let pages_spec = selected_pages
+                                    .iter()
+                                    .map(|p| p.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let mut rotations: std::collections::BTreeMap<usize, u8> = std::collections::BTreeMap::new();
+                                for t in &self.thumbnails {
+                                    if t.rotation_quadrants % 4 != 0 {
+                                        rotations.insert(t.page_index_1based, t.rotation_quadrants % 4);
+                                    }
+                                }
+                                let result = convert_pdf_to_jpg_core(
+                                    &inp,
+                                    out.as_deref(),
+                                    144,
+                                    85,
+                                    if pages_spec.is_empty() { None } else { Some(pages_spec.as_str()) },
+                                    None,
+                                    false,
+                                    Some(&rotations),
+                                    None,
+                                );
+                                match result {
+                                    Ok(dir) => {
+                                        self.status = format!("✅ Done. Output: {}", dir.display());
+                                        let _ = open_in_file_manager(&dir);
+                                    }
+                                    Err(e) => {
+                                        self.status = format!("❌ Error: {}", e);
+                                    }
+                                }
+                                self.busy = false;
+                            }
+                        }
+                    }
+                }
+            }
+
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     
@@ -604,15 +742,22 @@ impl eframe::App for GuiApp {
                     if !self.thumbnails.is_empty() {
                         ui.add_space(2.0);
  
-                        // Compact selection controls
-                        ui.horizontal(|ui| {
-                            if ui.add(egui::Button::new("✅ Select All").min_size(egui::vec2(0.0, button_height))).on_hover_text("Select all pages").clicked() {
-                                for t in &mut self.thumbnails { t.selected = true; }
+                        // Preview on top
+                        if let Some(fi) = self.focused_index {
+                            if let Some(t) = self.thumbnails.get(fi) {
+                                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                    ui.label(format!("Preview (Page {})", t.page_index_1based));
+                                    if let Some(tex) = &t.tex {
+                                        let aspect = if t.size.x > 0.0 { t.size.y / t.size.x } else { 1.0 };
+                                        let max_w = if aspect < 1.0 { PREVIEW_LANDSCAPE_MAX_W } else { PREVIEW_MAX_W };
+                                        let preview_size = egui::vec2(max_w, max_w * aspect);
+                                        ui.image((tex.id(), preview_size));
+                                    }
+                                });
                             }
-                            if ui.add(egui::Button::new("🚫 Deselect All").min_size(egui::vec2(0.0, button_height))).on_hover_text("Deselect all pages").clicked() {
-                                for t in &mut self.thumbnails { t.selected = false; }
-                            }
-                        });
+                        }
+
+                        ui.add_space(8.0);
 
                         let tile_padding = egui::vec2(6.0, 6.0);
                         let max_thumb_h = self.thumbnails.iter().map(|t| t.size.y).fold(0.0_f32, f32::max);
@@ -631,7 +776,7 @@ impl eframe::App for GuiApp {
                             .max_height(strip_h)
                             .show(ui, |ui| {
                                 ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                                    for t in &mut self.thumbnails {
+                                    for (idx, t) in self.thumbnails.iter_mut().enumerate() {
                                         let size = t.size + tile_padding * 2.0;
                                         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
 
@@ -652,10 +797,12 @@ impl eframe::App for GuiApp {
                                         // Toggle on click
                                         if response.clicked() {
                                             t.selected = !t.selected;
+                                            self.focused_index = Some(idx);
                                         }
 
                                         // Selection highlight border
-                                        let stroke = if t.selected { egui::Stroke::new(2.0, egui::Color32::from_rgb(66, 133, 244)) } else { egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.fg_stroke.color) };
+                                        let mut stroke = if t.selected { egui::Stroke::new(2.0, egui::Color32::from_rgb(66, 133, 244)) } else { egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.fg_stroke.color) };
+                                        if self.focused_index == Some(idx) { stroke = egui::Stroke::new(3.0, egui::Color32::from_rgb(10, 132, 255)); }
                                         ui.painter().rect_stroke(rect, egui::CornerRadius::same(6), stroke, egui::StrokeKind::Middle);
 
                                         // Rotation controls overlay (top-right inside tile)
@@ -690,16 +837,25 @@ impl eframe::App for GuiApp {
                                                 3 => { img = imageops::rotate270(&img); }
                                                 _ => {}
                                             }
-                                            let rotated_w = img.width();
-                                            let rotated_h = img.height();
-                                            let size = [rotated_w as usize, rotated_h as usize];
+                        let rotated_w = img.width();
+                        let rotated_h = img.height();
+                        let size = [rotated_w as usize, rotated_h as usize];
                                             let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
                                             if let Some(tex) = &mut t.tex {
                                                 tex.set(color_image, egui::TextureOptions::default());
                                             }
-                                            // Update displayed size to keep same bounding width based on THUMB_WIDTH
-                                            let aspect = if rotated_w > 0 { rotated_h as f32 / rotated_w as f32 } else { 1.0 };
-                                            t.size = egui::vec2(THUMB_WIDTH as f32, (THUMB_WIDTH as f32 * aspect).ceil());
+                        // Update displayed size with stronger landscape width target
+                        let aspect = if rotated_w > 0 { rotated_h as f32 / rotated_w as f32 } else { 1.0 };
+                        let height_first = egui::vec2(THUMB_TARGET_HEIGHT / aspect, THUMB_TARGET_HEIGHT);
+                        // landscape uses a larger width target
+                        let width_target = if aspect < 1.0 { THUMB_LANDSCAPE_WIDTH } else { THUMB_WIDTH as f32 };
+                        let width_first = egui::vec2(width_target, (width_target * aspect).ceil());
+                        t.size = if aspect < 1.0 { width_first } else { height_first };
+                                        }
+                                        // Auto-scroll to focused thumbnail
+                                        if self.focused_index == Some(idx) {
+                                            let target = egui::Rect::from_min_size(egui::pos2(rect.min.x - 12.0, rect.min.y), egui::vec2(rect.width() + 24.0, rect.height()));
+                                            ui.scroll_to_rect(target, Some(egui::Align::Center));
                                         }
                                     }
                                 });
@@ -727,79 +883,107 @@ impl eframe::App for GuiApp {
                 ..Default::default()
             };
             footer_frame.show(ui, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_extract = self.input_path.is_some() && !self.busy;
-                    let extract_clicked = {
-                        let mut clicked = false;
+                ui.horizontal(|ui| {
+                    // Left side: selection controls
+                    let can_select = !self.thumbnails.is_empty() && !self.busy;
+                    if ui
+                        .add_enabled(can_select, egui::Button::new("✅ Select All").min_size(egui::vec2(0.0, button_height)))
+                        .on_hover_text("Select all pages")
+                        .clicked()
+                    {
+                        for t in &mut self.thumbnails { t.selected = true; }
+                    }
+                    if ui
+                        .add_enabled(can_select, egui::Button::new("🚫 Deselect All").min_size(egui::vec2(0.0, button_height)))
+                        .on_hover_text("Deselect all pages")
+                        .clicked()
+                    {
+                        for t in &mut self.thumbnails { t.selected = false; }
+                    }
+
+                    // Right side: Extract button
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let can_extract = self.input_path.is_some() && !self.busy;
+                        let mut extract_clicked = false;
                         if let Some(tex) = &self.icon_extract {
                             if ui
-                                .add_enabled(can_extract, egui::Button::image_and_text((tex.id(), egui::vec2(ICON_DISPLAY_SIZE, ICON_DISPLAY_SIZE)), "Extract").min_size(egui::vec2(0.0, button_height)))
+                                .add_enabled(
+                                    can_extract,
+                                    egui::Button::image_and_text((tex.id(), egui::vec2(ICON_DISPLAY_SIZE, ICON_DISPLAY_SIZE)), "Extract")
+                                        .min_size(egui::vec2(0.0, button_height)),
+                                )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked() { clicked = true; }
-                    } else if ui
-                        .add_enabled(can_extract, egui::Button::new("Extract").min_size(egui::vec2(0.0, button_height)))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked() { clicked = true; }
-                            clicked
-                        };
-                    if extract_clicked {
-                        if let Some(inp) = self.input_path.clone() {
-                            let out = self.out_dir.clone();
-                            self.busy = true;
-                            self.status = "Converting…".to_string();
-
-                            // Determine selected pages; if none selected, show alert and abort
-                            let mut selected_pages: Vec<usize> = self
-                                .thumbnails
-                                .iter()
-                                .filter(|t| t.selected)
-                                .map(|t| t.page_index_1based)
-                                .collect();
-                            if selected_pages.is_empty() && !self.thumbnails.is_empty() {
-                                // No pages selected: show alert and abort extraction
-                                self.show_selection_alert = true;
-                                self.status.clear();
-                                self.busy = false;
-                                return;
+                                .clicked()
+                            {
+                                extract_clicked = true;
                             }
-                            selected_pages.sort_unstable();
-                            let pages_spec = selected_pages
-                                .iter()
-                                .map(|p| p.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",");
-
-                            // Build rotation map: page -> quadrants
-                            let mut rotations: std::collections::BTreeMap<usize, u8> = std::collections::BTreeMap::new();
-                            for t in &self.thumbnails {
-                                if t.rotation_quadrants % 4 != 0 {
-                                    rotations.insert(t.page_index_1based, t.rotation_quadrants % 4);
-                                }
-                            }
-
-                            let result = convert_pdf_to_jpg_core(
-                                &inp,
-                                out.as_deref(),
-                                144,
-                                85,
-                                if pages_spec.is_empty() { None } else { Some(pages_spec.as_str()) },
-                                None,
-                                false,
-                                Some(&rotations),
-                                None,
-                            );
-                            match result {
-                                Ok(dir) => {
-                                    self.status = format!("✅ Done. Output: {}", dir.display());
-                                    let _ = open_in_file_manager(&dir);
-                                }
-                                Err(e) => {
-                                    self.status = format!("❌ Error: {}", e);
-                                }
-                            }
-                            self.busy = false;
+                        } else if ui
+                            .add_enabled(can_extract, egui::Button::new("Extract").min_size(egui::vec2(0.0, button_height)))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            extract_clicked = true;
                         }
-                    }
+
+                        if extract_clicked {
+                            if let Some(inp) = self.input_path.clone() {
+                                let out = self.out_dir.clone();
+                                self.busy = true;
+                                self.status = "Converting…".to_string();
+
+                                // Determine selected pages; if none selected, show alert and abort
+                                let mut selected_pages: Vec<usize> = self
+                                    .thumbnails
+                                    .iter()
+                                    .filter(|t| t.selected)
+                                    .map(|t| t.page_index_1based)
+                                    .collect();
+                                if selected_pages.is_empty() && !self.thumbnails.is_empty() {
+                                    // No pages selected: show alert and abort extraction
+                                    self.show_selection_alert = true;
+                                    self.status.clear();
+                                    self.busy = false;
+                                    return;
+                                }
+                                selected_pages.sort_unstable();
+                                let pages_spec = selected_pages
+                                    .iter()
+                                    .map(|p| p.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+
+                                // Build rotation map: page -> quadrants
+                                let mut rotations: std::collections::BTreeMap<usize, u8> = std::collections::BTreeMap::new();
+                                for t in &self.thumbnails {
+                                    if t.rotation_quadrants % 4 != 0 {
+                                        rotations.insert(t.page_index_1based, t.rotation_quadrants % 4);
+                                    }
+                                }
+
+                                let result = convert_pdf_to_jpg_core(
+                                    &inp,
+                                    out.as_deref(),
+                                    144,
+                                    85,
+                                    if pages_spec.is_empty() { None } else { Some(pages_spec.as_str()) },
+                                    None,
+                                    false,
+                                    Some(&rotations),
+                                    None,
+                                );
+                                match result {
+                                    Ok(dir) => {
+                                        self.status = format!("✅ Done. Output: {}", dir.display());
+                                        let _ = open_in_file_manager(&dir);
+                                    }
+                                    Err(e) => {
+                                        self.status = format!("❌ Error: {}", e);
+                                    }
+                                }
+                                self.busy = false;
+                            }
+                        }
+                    });
                 });
             });
         });
