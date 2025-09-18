@@ -1,5 +1,6 @@
 use clap::{ArgAction, Parser};
 use image::codecs::jpeg::JpegEncoder;
+use image::imageops;
 use image::ColorType;
 use pdfium_render::prelude::*;
 use std::env;
@@ -22,6 +23,7 @@ const WINDOW_WIDTH: f32 = 620.0;
 const WINDOW_HEIGHT_INITIAL: f32 = 330.0;
 const WINDOW_HEIGHT_NO_THUMBS: f32 = 260.0;
 const WINDOW_HEIGHT_WITH_THUMBS: f32 = 280.0;
+const WINDOW_HEIGHT_MAX: f32 = 720.0;
 const THUMB_WIDTH: u32 = 180;
 
 #[derive(Parser, Debug)]
@@ -77,6 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cli.pages.as_deref(),
             cli.prefix.as_deref(),
             cli.force,
+            None,
             Some(&mut progress),
         )?;
         return Ok(());
@@ -95,6 +98,7 @@ fn convert_pdf_to_jpg_core(
     pages_spec: Option<&str>,
     prefix_opt: Option<&str>,
     force: bool,
+    rotations: Option<&std::collections::BTreeMap<usize, u8>>,
     mut progress: Option<&mut dyn FnMut(String)>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     if !input_path.exists() {
@@ -169,7 +173,17 @@ fn convert_pdf_to_jpg_core(
                 .set_target_height(target_height_px as i32),
         )?;
 
-        let dyn_image = bitmap.as_image();
+        let mut dyn_image = bitmap.as_image().clone();
+        if let Some(map) = rotations {
+            if let Some(&q) = map.get(&index_1based) {
+                match q % 4 {
+                    1 => { dyn_image = image::DynamicImage::ImageRgba8(imageops::rotate90(&dyn_image.to_rgba8())); }
+                    2 => { dyn_image = image::DynamicImage::ImageRgba8(imageops::rotate180(&dyn_image.to_rgba8())); }
+                    3 => { dyn_image = image::DynamicImage::ImageRgba8(imageops::rotate270(&dyn_image.to_rgba8())); }
+                    _ => {}
+                }
+            }
+        }
         let rgb8 = dyn_image.to_rgb8();
 
         let filename = format!("{}{:04}.jpg", prefix, index_1based);
@@ -287,6 +301,12 @@ struct PageThumb {
     selected: bool,
     tex: Option<egui::TextureHandle>,
     size: egui::Vec2,
+    // rotation in 90° steps: 0,1,2,3
+    rotation_quadrants: u8,
+    // original RGBA8 bytes and dimensions for regenerating rotated thumbnails
+    base_w: u32,
+    base_h: u32,
+    base_rgba: Vec<u8>,
 }
 
 struct GuiApp {
@@ -359,8 +379,11 @@ impl GuiApp {
                 )?;
 
                 let rgba = bitmap.as_image().to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                let base_w = rgba.width();
+                let base_h = rgba.height();
+                let size = [base_w as usize, base_h as usize];
+                let base_bytes = rgba.as_raw().to_vec();
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &base_bytes);
                 let tex = ctx.load_texture(
                     format!("thumb-{}-{}", path.display(), i + 1),
                     color_image,
@@ -372,6 +395,10 @@ impl GuiApp {
                     selected: true,
                     tex: Some(tex),
                     size: egui::vec2(width_px as f32, height_px as f32),
+                    rotation_quadrants: 0,
+                    base_w,
+                    base_h,
+                    base_rgba: base_bytes,
                 });
             }
             Ok(())
@@ -415,8 +442,15 @@ impl eframe::App for GuiApp {
             }
         }
 
-        // Dynamically tighten window height
-        let desired_h = if self.thumbnails.is_empty() { WINDOW_HEIGHT_NO_THUMBS } else { WINDOW_HEIGHT_WITH_THUMBS };
+        // Dynamically adjust window height based on content (thumbnails)
+        let desired_h = if self.thumbnails.is_empty() {
+            WINDOW_HEIGHT_NO_THUMBS
+        } else {
+            // header + footer + controls padding + strip height
+            let max_thumb_h = self.thumbnails.iter().map(|t| t.size.y).fold(0.0_f32, f32::max);
+            let strip_h = (max_thumb_h + 50.0).max(72.0);
+            (HEADER_HEIGHT + FOOTER_HEIGHT + 80.0 + strip_h).clamp(WINDOW_HEIGHT_WITH_THUMBS, WINDOW_HEIGHT_MAX)
+        };
         if self.last_height.map_or(true, |h| (h - desired_h).abs() > f32::EPSILON) {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WINDOW_WIDTH, desired_h)));
             self.last_height = Some(desired_h);
@@ -582,7 +616,7 @@ impl eframe::App for GuiApp {
 
                         let tile_padding = egui::vec2(6.0, 6.0);
                         let max_thumb_h = self.thumbnails.iter().map(|t| t.size.y).fold(0.0_f32, f32::max);
-                        let strip_h = (max_thumb_h + tile_padding.y * 2.0 + 4.0).clamp(72.0, 160.0);
+                        let strip_h = (max_thumb_h + 50.0).max(72.0);
 
                         egui::Frame {
                             fill: egui::Color32::from_rgb(250, 250, 252),
@@ -596,15 +630,16 @@ impl eframe::App for GuiApp {
                             .auto_shrink([false, false])
                             .max_height(strip_h)
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
+                                ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                                     for t in &mut self.thumbnails {
                                         let size = t.size + tile_padding * 2.0;
                                         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
 
                                         // Draw thumbnail centered inside padded rect
                                         if let Some(tex) = &t.tex {
+                                            // Pin image to top-left inside tile to avoid vertical jump on rotation
                                             let img_rect = egui::Rect::from_min_size(
-                                                rect.min + tile_padding,
+                                                egui::pos2(rect.min.x + tile_padding.x, rect.min.y + tile_padding.y),
                                                 t.size,
                                             );
                                             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
@@ -622,6 +657,50 @@ impl eframe::App for GuiApp {
                                         // Selection highlight border
                                         let stroke = if t.selected { egui::Stroke::new(2.0, egui::Color32::from_rgb(66, 133, 244)) } else { egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.fg_stroke.color) };
                                         ui.painter().rect_stroke(rect, egui::CornerRadius::same(6), stroke, egui::StrokeKind::Middle);
+
+                                        // Rotation controls overlay (top-right inside tile)
+                                        let btn_size = egui::vec2(20.0, 20.0);
+                                        let pad = 4.0;
+                                        let top_right = egui::pos2(rect.max.x - pad - btn_size.x, rect.min.y + pad);
+                                        let left_btn_rect = egui::Rect::from_min_size(top_right - egui::vec2(btn_size.x + 4.0, 0.0), btn_size);
+                                        let right_btn_rect = egui::Rect::from_min_size(top_right, btn_size);
+
+                                        // Draw backgrounds
+                                        let bg = ui.visuals().widgets.inactive.bg_fill;
+                                        ui.painter().rect_filled(left_btn_rect, egui::CornerRadius::same(4), bg);
+                                        ui.painter().rect_filled(right_btn_rect, egui::CornerRadius::same(4), bg);
+                                        // Draw labels '⟲' and '⟳'
+                                        ui.painter().text(left_btn_rect.center(), egui::Align2::CENTER_CENTER, "⟲", egui::TextStyle::Small.resolve(ui.style()), ui.visuals().text_color());
+                                        ui.painter().text(right_btn_rect.center(), egui::Align2::CENTER_CENTER, "⟳", egui::TextStyle::Small.resolve(ui.style()), ui.visuals().text_color());
+
+                                        let left_resp = ui.interact(left_btn_rect, ui.id().with((t.page_index_1based, "rot_l")), egui::Sense::click());
+                                        let right_resp = ui.interact(right_btn_rect, ui.id().with((t.page_index_1based, "rot_r")), egui::Sense::click());
+                                        if left_resp.hovered() || right_resp.hovered() {
+                                            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+                                        }
+                                        if left_resp.clicked() || right_resp.clicked() {
+                                            if left_resp.clicked() { t.rotation_quadrants = (t.rotation_quadrants + 3) % 4; }
+                                            if right_resp.clicked() { t.rotation_quadrants = (t.rotation_quadrants + 1) % 4; }
+
+                                            // Rebuild thumbnail texture according to rotation
+                                            let mut img = image::RgbaImage::from_raw(t.base_w, t.base_h, t.base_rgba.clone()).unwrap();
+                                            match t.rotation_quadrants % 4 {
+                                                1 => { img = imageops::rotate90(&img); }
+                                                2 => { img = imageops::rotate180(&img); }
+                                                3 => { img = imageops::rotate270(&img); }
+                                                _ => {}
+                                            }
+                                            let rotated_w = img.width();
+                                            let rotated_h = img.height();
+                                            let size = [rotated_w as usize, rotated_h as usize];
+                                            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                                            if let Some(tex) = &mut t.tex {
+                                                tex.set(color_image, egui::TextureOptions::default());
+                                            }
+                                            // Update displayed size to keep same bounding width based on THUMB_WIDTH
+                                            let aspect = if rotated_w > 0 { rotated_h as f32 / rotated_w as f32 } else { 1.0 };
+                                            t.size = egui::vec2(THUMB_WIDTH as f32, (THUMB_WIDTH as f32 * aspect).ceil());
+                                        }
                                     }
                                 });
                             });
@@ -690,6 +769,14 @@ impl eframe::App for GuiApp {
                                 .collect::<Vec<_>>()
                                 .join(",");
 
+                            // Build rotation map: page -> quadrants
+                            let mut rotations: std::collections::BTreeMap<usize, u8> = std::collections::BTreeMap::new();
+                            for t in &self.thumbnails {
+                                if t.rotation_quadrants % 4 != 0 {
+                                    rotations.insert(t.page_index_1based, t.rotation_quadrants % 4);
+                                }
+                            }
+
                             let result = convert_pdf_to_jpg_core(
                                 &inp,
                                 out.as_deref(),
@@ -698,6 +785,7 @@ impl eframe::App for GuiApp {
                                 if pages_spec.is_empty() { None } else { Some(pages_spec.as_str()) },
                                 None,
                                 false,
+                                Some(&rotations),
                                 None,
                             );
                             match result {
