@@ -4,7 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+rfd = "0.14"
+
 pdfium-render = { version = "0.8.35", features = ["image"] }
 image = "0.25"
 clap = { version = "4.5", features = ["derive"] }
+eframe = "0.32"
 
+
+
+egui_extras = { version = "0.32", features = ["svg"] }
+
+usvg = "0.45"
